@@ -59,6 +59,7 @@ import {
   selectVersion,
   updateVersion,
 } from "../lib/versionsModel.js";
+import { DEFAULT_TAKES, normalizeTakes, takesRoomError } from "../lib/trackTakes.js";
 import { patchJob, subscribeJobs } from "../lib/jobStore.js";
 import { mirrorAlbumJob } from "../lib/albumJobMirror.js";
 import { cancelledAlbumState, albumStudioHref } from "../lib/albumTracks.js";
@@ -443,13 +444,21 @@ export default function Dashboard({ initialProject = "", initialStep = "" }) {
         (job.status === "done" || job.status === "error" || job.status === "interrupted");
       prevStatus = job?.status || null;
       if (!becameTerminal || cancelled) return;
-      if (job.status === "error") {
-        setError(job.message || "Génération audio en erreur");
+      if (job.status === "error" || job.status === "interrupted") {
+        if (job.status === "error") setError(job.message || "Génération audio en erreur");
+        else if ((Number(job.takesSaved) || 0) > 0) setSaveMsg(job.message || "Génération annulée");
         setStepProgress(null);
-        return;
-      }
-      if (job.status === "interrupted") {
-        setStepProgress(null);
+        // Prises multiples : des prises réussies ont pu être enregistrées avant l’erreur / l’annulation.
+        if ((Number(job.takesSaved) || 0) > 0) {
+          void api
+            .getProject(projectId)
+            .then(({ project: saved }) => {
+              if (!cancelled) {
+                setProject(normalizeProjectState({ ...emptyProject(), ...(saved.project || {}) }));
+              }
+            })
+            .catch(() => {});
+        }
         return;
       }
       void (async () => {
@@ -761,13 +770,21 @@ export default function Dashboard({ initialProject = "", initialStep = "" }) {
     }
   }
 
-  async function startTrackBackground(preview, projectOverride = null) {
+  async function startTrackBackground(preview, projectOverride = null, takes = DEFAULT_TAKES) {
     if (!keysReady(loadKeys())) {
       setError("Configure d'abord un LLM (Gemini ou Ollama) dans Paramètres.");
       window.location.href = "/parametres?section=ia";
       return;
     }
     setError("");
+    const wantedTakes = preview ? 1 : normalizeTakes(takes, DEFAULT_TAKES);
+    if (!preview && wantedTakes > 1) {
+      const roomErr = takesRoomError(projectOverride || project, wantedTakes);
+      if (roomErr) {
+        setError(roomErr);
+        return;
+      }
+    }
     try {
       const base = projectOverride || project;
       const saved = await persist(base, {
@@ -794,6 +811,7 @@ export default function Dashboard({ initialProject = "", initialStep = "" }) {
         projectId: pid,
         preview: Boolean(preview),
         href: studioHref(pid, "tracks"),
+        takes: preview ? 1 : normalizeTakes(takes, DEFAULT_TAKES),
       });
     } catch (e) {
       setError(e.message || "Impossible de lancer la génération audio");
@@ -2061,9 +2079,9 @@ export default function Dashboard({ initialProject = "", initialStep = "" }) {
                   eventType: "ace-taste",
                   message: "Préférences appliquées — nouvelle version…",
                 });
-                return startTrackBackground(false, next);
+                return startTrackBackground(false, next, opts?.takes);
               }
-              return startTrackBackground(false);
+              return startTrackBackground(false, null, opts?.takes);
             }}
             onCancelGenerate={() => cancelStepGeneration()}
             onAcceptTrackPreview={() => startTrackBackground(false)}

@@ -292,7 +292,7 @@ function assembleTrackResult({
  * Démarre la gen audio sans bloquer (évite Cloudflare 524 / proxy ~100s).
  * Le client poll via pollTrack.
  */
-export async function startTrack({ keys, lyrics, artist: artistIn, preview = false, skipStyleReference = false, forceAceModelId = null, qaRetry = 0, qaBest = null, voiceRetry = 0, voiceBest = null }) {
+export async function startTrack({ keys, lyrics, artist: artistIn, preview = false, skipStyleReference = false, forceAceModelId = null, qaRetry = 0, qaBest = null, voiceRetry = 0, voiceBest = null, seed = null }) {
   // compat : anciens clients (voiceRetry / voiceBest)
   if (!qaRetry && voiceRetry) qaRetry = voiceRetry;
   if (!qaBest && voiceBest) qaBest = voiceBest;
@@ -437,6 +437,7 @@ export async function startTrack({ keys, lyrics, artist: artistIn, preview = fal
       styleLock,
       artist,
       forceModelId: String(forceAceModelId || "").trim() || null,
+      seed: seed ?? null,
     });
     return {
       pollNeeded: true,

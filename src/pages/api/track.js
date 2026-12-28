@@ -19,28 +19,13 @@ import {
   testAceStep,
 } from "../../server/aceStep.js";
 import { testReplicateToken } from "../../server/replicate.js";
-import { getSessionFromCookies, ROLE_ADMIN } from "../../server/auth.js";
-import { assertGenerationAllowed, spendCredits } from "../../server/credits.js";
-
-async function chargeTrackIfNeeded(cookies, body) {
-  const session = getSessionFromCookies(cookies);
-  if (!session?.email) {
-    const err = new Error("Non autorisé");
-    err.status = 401;
-    throw err;
-  }
-  const isAdmin = session.role === ROLE_ADMIN;
-  const preview = Boolean(body?.preview);
-  if (preview) {
-    return { session, charged: false, credits: null };
-  }
-  if (isAdmin) {
-    return { session, charged: false, credits: null };
-  }
-  await assertGenerationAllowed(session.email, { isAdmin: false });
-  const spent = await spendCredits(session.email, 1);
-  return { session, charged: true, credits: spent.balance };
-}
+import { getSessionFromCookies } from "../../server/auth.js";
+import {
+  batchBillingContext,
+  chargeTrackIfNeeded,
+  checkBatchCredits,
+  settleBatchTake,
+} from "../../server/trackTakeCredits.js";
 
 function songGenProbePayload(info) {
   const large = info.largeModel;
@@ -336,9 +321,21 @@ export async function POST({ request, cookies }) {
       }
     }
 
+    if (action === "batch-check") {
+      const data = await checkBatchCredits(cookies, body);
+      return json(data);
+    }
+
     if (action === "poll") {
       if (!body?.generationId) return error("generationId manquant", 400);
       const data = await pollTrackAsync(body, { owner: getSessionFromCookies(cookies)?.email || null });
+      if (data?.done && data?.track && body?.chargeOnSuccess) {
+        // Ne jamais perdre une prise livrée à cause du débit : settleBatchTake ne rejette pas.
+        const bill = batchBillingContext(cookies, body);
+        return json(
+          await settleBatchTake(bill, data, [body.generationId, data.generationId]),
+        );
+      }
       return json(data);
     }
 
@@ -358,6 +355,15 @@ export async function POST({ request, cookies }) {
     const bill = await chargeTrackIfNeeded(cookies, body);
     // Jamais synchrone : réponse ≤ 8 s, la suite tourne en job (poll). Cf. incident 499/502.
     const data = await startTrackAsync(body, { owner: bill.session?.email || null });
+    if (bill.chargeOnSuccess && data && !data.pollNeeded) {
+      // Démarrage rapide sans poll : le morceau est déjà livré.
+      const settled = await settleBatchTake(
+        bill,
+        { done: true, track: data },
+        [data.generationId],
+      );
+      return json({ ...data, credits: settled.credits ?? null, charged: settled.charged, chargeWarning: settled.chargeWarning });
+    }
     return json({ ...data, credits: bill.credits });
   } catch (e) {
     const action = String(body?.action || "start").trim();

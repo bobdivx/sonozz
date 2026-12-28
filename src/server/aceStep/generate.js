@@ -83,6 +83,8 @@ export async function startAceStep(keys, {
   durationSec = undefined,
   /** Lab : overrides optionnels (steps, CFG, noise…). null/undefined = auto DiT. */
   labOverrides = null,
+  /** Prises multiples : graine imposée pour cette prise (sinon graine aléatoire, comme avant). */
+  seed = null,
 } = {}) {
   const base = resolveAceStepBaseUrl(keys);
   let info = await testAceStep(keys);
@@ -483,6 +485,12 @@ export async function startAceStep(keys, {
     refUrl ? `ref=${String(referenceAudioTitle || "").slice(0, 40) || "audio"}` : "ref=OFF",
     `caption=${String(body.style || "").slice(0, 120).replace(/\s+/g, " ")}…`,
   );
+
+  const takeSeed = Number(seed);
+  if (seed != null && seed !== "" && Number.isInteger(takeSeed) && takeSeed >= 0 && body && typeof body === "object") {
+    body.seed = takeSeed;
+    body.randomSeed = false;
+  }
 
   let created;
   try {

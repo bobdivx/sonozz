@@ -4,6 +4,13 @@ import { emptyProject, studioHref } from "../studio.js";
 import { persistAudioRemote } from "../audioResolve.js";
 import { stripClipsForDb, normalizeProjectClips } from "../clipsModel.js";
 import { appendVersion, normalizeProjectVersions } from "../versionsModel.js";
+import {
+  distinctSeeds,
+  freeTrackVersionSlots,
+  normalizeTakes,
+  takeProgressLabel,
+  takesRoomError,
+} from "../trackTakes.js";
 import { trackAborts } from "./state.js";
 import { ensureRunning } from "./runnerCore.js";
 
@@ -43,7 +50,10 @@ export function startMusicTrackJob({
   preview = false,
   href,
   label,
+  takes = 1,
 } = {}) {
+  // Un extrait reste une seule prise.
+  const takeCount = preview ? 1 : normalizeTakes(takes, 1);
   if (!projectId) throw new Error("projectId manquant pour le morceau");
   const id = musicTrackJobId(projectId);
   const existing = getJob(id);
@@ -55,11 +65,15 @@ export function startMusicTrackJob({
     type: "track",
     status: "running",
     phase: "running",
-    label: label || (preview ? "Extrait audio" : "Morceau"),
+    label: label || (preview ? "Extrait audio" : takeCount > 1 ? `Morceau · ${takeCount} prises` : "Morceau"),
     message: preview ? "Démarrage extrait…" : "Démarrage génération audio…",
     progress: 4,
     projectId,
     preview: Boolean(preview),
+    takes: takeCount,
+    takeIndex: 0,
+    takesSaved: 0,
+    takeSeeds: takeCount > 1 ? distinctSeeds(takeCount) : null,
     generationId: null,
     musicKind: null,
     draft: null,
@@ -92,26 +106,199 @@ export async function runTrackBackgroundJob(job) {
   const abortState = { aborted: false };
   trackAborts.set(id, abortState);
 
-  const { project: saved } = await api.getProject(projectId);
-  if (!saved?.id) throw new Error("Projet introuvable pour le morceau");
-  if (abortState.aborted) return;
-
-  let project = { ...emptyProject(), ...(saved.project || {}) };
-  const seed = saved.seed || {};
-  const preview = Boolean(job.preview);
-  const live = getJob(id) || job;
-
-  patchJob(id, {
-    message: live.generationId
-      ? preview
-        ? "Reprise extrait…"
-        : "Reprise génération audio…"
-      : preview
-        ? "Extrait en arrière-plan…"
-        : "Morceau en arrière-plan…",
-  });
-
   try {
+    const { project: saved } = await api.getProject(projectId);
+    if (!saved?.id) throw new Error("Projet introuvable pour le morceau");
+    if (abortState.aborted) return;
+
+    let project = { ...emptyProject(), ...(saved.project || {}) };
+    const seed = saved.seed || {};
+    const preview = Boolean(job.preview);
+    const live = getJob(id) || job;
+    const takes = preview ? 1 : normalizeTakes(live.takes, 1);
+    const batch = takes > 1;
+    const seeds =
+      batch && Array.isArray(live.takeSeeds) && live.takeSeeds.length >= takes
+        ? live.takeSeeds
+        : batch
+          ? distinctSeeds(takes)
+          : null;
+    // takeIndex = prochaine prise à faire ; peut valoir `takes` (tout est fait, fin non écrite).
+    let index = Math.max(0, Math.floor(Number(live.takeIndex) || 0));
+    let savedCount = Math.max(0, Math.floor(Number(live.takesSaved) || 0));
+    const failures = [];
+
+    const patchIfAlive = (patch) => {
+      if (getJob(id)) patchJob(id, patch);
+    };
+    const prefix = (i) => (batch ? `${takeProgressLabel(i + 1, takes)} · ` : "");
+
+    patchIfAlive({
+      message: live.generationId
+        ? `${prefix(index)}${preview ? "Reprise extrait…" : "Reprise génération audio…"}`
+        : `${prefix(index)}${preview ? "Extrait en arrière-plan…" : "Morceau en arrière-plan…"}`,
+    });
+
+    if (batch && index === 0 && savedCount === 0 && !live.generationId) {
+      // Avant la première prise : place pour toutes les versions, puis solde pour tout le lot.
+      const roomErr = takesRoomError(project, takes);
+      if (roomErr) throw new Error(roomErr);
+      patchIfAlive({ message: `${prefix(0)}vérification des crédits…` });
+      await api.trackBatchCheck(takes);
+    }
+
+    for (; index < takes; index += 1) {
+      if (abortState.aborted) break;
+      const current = getJob(id) || {};
+      // Reprise : la génération en cours appartient à la prise takeIndex seulement.
+      const resumeId = index === (Math.floor(Number(live.takeIndex) || 0)) ? live.generationId : null;
+      patchIfAlive({
+        takeIndex: index,
+        takesSaved: savedCount,
+        generationId: resumeId || null,
+        musicKind: resumeId ? current.musicKind || live.musicKind || null : null,
+        draft: resumeId ? current.draft || live.draft || null : null,
+        progress: Math.round((index / takes) * 100) + 2,
+        message: `${prefix(index)}${resumeId ? "reprise…" : "démarrage…"}`,
+      });
+
+      try {
+        // Recharge le projet pour ajouter la prise aux versions déjà enregistrées.
+        const fresh = await api.getProject(projectId);
+        project = { ...emptyProject(), ...(fresh?.project || project) };
+        if (freeTrackVersionSlots(project) < 1) {
+          throw new Error(
+            takesRoomError(project, 1) ||
+              "Maximum de versions atteint — supprime des versions avant d’en générer une nouvelle.",
+          );
+        }
+        const result = await generateOneTake({
+          id,
+          projectId,
+          project,
+          seed,
+          preview,
+          abortState,
+          resume: resumeId
+            ? { generationId: resumeId, musicKind: live.musicKind, draft: live.draft }
+            : null,
+          takeSeed: batch ? seeds[index] : null,
+          batch,
+          takes,
+          takeNumber: index + 1,
+        });
+        if (result?.saved) savedCount += 1;
+        if (result?.aborted || abortState.aborted) {
+          abortState.aborted = true;
+          break;
+        }
+        patchIfAlive({ takesSaved: savedCount, takeIndex: index + 1, generationId: null, draft: null });
+      } catch (e) {
+        if (e?.name === "AbortError" || abortState.aborted) {
+          abortState.aborted = true;
+          break;
+        }
+        if (!batch) throw e;
+        failures.push({ take: index + 1, message: e?.message || "erreur" });
+        patchIfAlive({ generationId: null, draft: null });
+        // Plus de crédits : inutile de tenter les prises suivantes.
+        if (/crédit/i.test(String(e?.message || ""))) {
+          failures.push({ take: null, message: "prises suivantes non lancées" });
+          index = takes;
+          break;
+        }
+      }
+    }
+
+    if (!getJob(id)) return;
+
+    if (abortState.aborted) {
+      patchIfAlive({
+        status: "interrupted",
+        phase: "interrupted",
+        message: batch
+          ? `Génération annulée — ${savedCount} prise${savedCount > 1 ? "s" : ""} conservée${savedCount > 1 ? "s" : ""}`
+          : "Génération audio annulée",
+        takesSaved: savedCount,
+        generationId: null,
+        draft: null,
+      });
+      return;
+    }
+
+    if (batch && failures.length) {
+      const detail = failures
+        .filter((f) => f.take != null)
+        .map((f) => `prise ${f.take} : ${f.message}`)
+        .join(" ; ");
+      const stopped = failures.some((f) => f.take == null) ? " Prises suivantes non lancées." : "";
+      patchIfAlive({
+        status: savedCount > 0 ? "done" : "error",
+        phase: savedCount > 0 ? "done" : "error",
+        progress: 100,
+        takesSaved: savedCount,
+        partialError: true,
+        message: `${savedCount} prise${savedCount > 1 ? "s" : ""} sur ${takes} enregistrée${savedCount > 1 ? "s" : ""} — ${detail}.${stopped}${savedCount > 0 ? " Choisis dans Versions." : ""}`,
+        generationId: null,
+        draft: null,
+      });
+      return;
+    }
+
+    patchIfAlive({
+      status: "done",
+      phase: "done",
+      progress: 100,
+      takesSaved: savedCount,
+      message: batch
+        ? `${savedCount} prises prêtes — écoute-les et choisis dans Versions`
+        : preview
+          ? "Extrait prêt — écoute le brouillon"
+          : "Morceau terminé",
+      generationId: null,
+      draft: null,
+    });
+  } catch (e) {
+    const wasAbort = e?.name === "AbortError" || abortState.aborted;
+    if (getJob(id)) {
+      patchJob(id, {
+        status: wasAbort ? "interrupted" : "error",
+        phase: wasAbort ? "interrupted" : "error",
+        message: wasAbort ? "Génération audio annulée" : e?.message || "Morceau en erreur",
+      });
+    }
+    if (!wasAbort) throw e;
+  } finally {
+    trackAborts.delete(id);
+  }
+}
+
+/**
+ * Une prise : génération (poll), persistance S3, ajout comme nouvelle version.
+ * `resume` reprend une génération déjà lancée (navigation / rechargement).
+ */
+async function generateOneTake({
+  id,
+  projectId,
+  project,
+  seed,
+  preview,
+  abortState,
+  resume = null,
+  takeSeed = null,
+  batch = false,
+  takes = 1,
+  takeNumber = 1,
+}) {
+  const live = {
+    generationId: resume?.generationId || null,
+    musicKind: resume?.musicKind || null,
+    draft: resume?.draft || null,
+  };
+  const label = (msg) => (batch ? `${takeProgressLabel(takeNumber, takes)} · ${msg}` : msg);
+  const span = batch ? 100 / takes : 100;
+  const base = batch ? ((takeNumber - 1) / takes) * 100 : 0;
+  {
     // Solo : le serveur choisit le plan (LLM si dispo). Album : rôle déjà imposé côté album job.
     const albumForced =
       project.albumMeta?.trackRole ||
@@ -124,6 +311,8 @@ export async function runTrackBackgroundJob(job) {
     let result = await api.track(
       {
         preview,
+        ...(takeSeed != null ? { seed: takeSeed } : {}),
+        ...(batch ? { chargeOnSuccess: true, takes } : {}),
         lyrics: project.lyrics,
         artist: {
           ...project.artist,
@@ -141,8 +330,11 @@ export async function runTrackBackgroundJob(job) {
       (p) => {
         if (!p || abortState.aborted || !getJob(id)) return;
         patchJob(id, {
-          progress: Math.max(8, Math.min(96, Number(p.percent) || 12)),
-          message: p.message || (preview ? "Extrait…" : "Génération audio…"),
+          progress: Math.max(
+            2,
+            Math.min(99, Math.round(base + (Math.max(8, Math.min(96, Number(p.percent) || 12)) / 100) * span)),
+          ),
+          message: label(p.message || (preview ? "Extrait…" : "Génération audio…")),
           phase: p.phase || "running",
           musicKind: p.musicKind || getJob(id)?.musicKind || undefined,
           model: p.model || p.modelLabel || undefined,
@@ -187,19 +379,14 @@ export async function runTrackBackgroundJob(job) {
       },
     );
 
-    if (abortState.aborted) {
-      if (getJob(id)) {
-        patchJob(id, {
-          status: "interrupted",
-          phase: "interrupted",
-          message: "Génération audio annulée",
-        });
-      }
-      return;
-    }
+    if (abortState.aborted) return { aborted: true, saved: false };
 
     if (result?.audioUrl) {
-      patchJob(id, { progress: 88, phase: "saving", message: "Persistance audio S3…" });
+      patchJob(id, {
+        progress: Math.round(base + 0.88 * span),
+        phase: "saving",
+        message: label("Persistance audio S3…"),
+      });
       try {
         const persisted = await persistAudioRemote(result.audioUrl, projectId);
         if (persisted?.audioUrl) {
@@ -257,7 +444,9 @@ export async function runTrackBackgroundJob(job) {
         message:
           result?.isPreview || result?.status === "preview-ready"
             ? "Extrait prêt — écoute le brouillon"
-            : "Étape Morceau générée",
+            : batch
+              ? `Prise ${takeNumber} sur ${takes} enregistrée`
+              : "Étape Morceau générée",
       },
     });
 
@@ -279,32 +468,6 @@ export async function runTrackBackgroundJob(job) {
       }
     }
 
-    if (abortState.aborted || !getJob(id)) return;
-
-    if (getJob(id)) {
-      patchJob(id, {
-        status: "done",
-        phase: "done",
-        progress: 100,
-        message:
-          result?.isPreview || result?.status === "preview-ready"
-            ? "Extrait prêt — écoute le brouillon"
-            : "Morceau terminé",
-        generationId: null,
-        draft: null,
-      });
-    }
-  } catch (e) {
-    const wasAbort = e?.name === "AbortError" || abortState.aborted;
-    if (getJob(id)) {
-      patchJob(id, {
-        status: wasAbort ? "interrupted" : "error",
-        phase: wasAbort ? "interrupted" : "error",
-        message: wasAbort ? "Génération audio annulée" : e?.message || "Morceau en erreur",
-      });
-    }
-    if (!wasAbort) throw e;
-  } finally {
-    trackAborts.delete(id);
+    return { aborted: Boolean(abortState.aborted), saved: true, result, project: next };
   }
 }

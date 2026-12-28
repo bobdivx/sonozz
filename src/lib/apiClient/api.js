@@ -48,6 +48,8 @@ export const api = {
     }),
   lyrics: (payload) => requestJob("/api/lyrics", payload),
   track: (payload, onProgress, opts) => trackWithPoll(payload, onProgress, opts),
+  /** Vérifie le solde pour un lot de prises (ne débite rien). */
+  trackBatchCheck: (takes) => request("/api/track", { action: "batch-check", takes }),
   /** Planifie les themes des pistes restantes d'un album (hors lead). */
   albumPlan: (payload) => request("/api/album", { action: "plan", ...payload }),
   /** Ping ACE-Step Studio (URL des cles) — ne lance pas de generation. */

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import { DEFAULT_TAKES, TAKE_CHOICES } from "../../lib/trackTakes.js";
 import { createPortal } from "preact/compat";
 import {
   AudioLines,
@@ -165,6 +166,8 @@ export default function TracksStep({
   onRenameTrack,
   onAceTasteChange,
 }) {
+  // Prises par lancement (génération complète) : 2 par défaut.
+  const [takesChoice, setTakesChoice] = useState(DEFAULT_TAKES);
   const [musicProvider, setMusicProvider] = useState("replicate");
   const [songGenUrl, setSongGenUrl] = useState("http://127.0.0.1:7860");
   const [aceStepUrl, setAceStepUrl] = useState("http://127.0.0.1:3001");
@@ -385,7 +388,7 @@ export default function TracksStep({
     setTasteHint("");
     try {
       if (onGenerate) {
-        await onGenerate({ aceTaste: next });
+        await onGenerate({ aceTaste: next, takes: takesChoice });
         setTasteHint("Nouvelle version lancée avec tes corrections");
       } else if (onAceTasteChange) {
         await onAceTasteChange(next, "Préférences enregistrées");
@@ -1199,6 +1202,34 @@ export default function TracksStep({
         </div>
       )}
 
+      {canGenerateAudio ? (
+        <div class="flex flex-wrap items-center gap-3">
+          <span class="text-sm text-base-content/70" id="takes-choice-label">
+            Prises par lancement
+          </span>
+          <div class="join" role="radiogroup" aria-labelledby="takes-choice-label">
+            {TAKE_CHOICES.map((n) => (
+              <button
+                key={n}
+                type="button"
+                role="radio"
+                aria-checked={takesChoice === n}
+                class={`btn btn-sm join-item ${takesChoice === n ? "btn-primary" : "btn-outline"}`}
+                disabled={loading}
+                onClick={() => setTakesChoice(n)}
+              >
+                {n}
+              </button>
+            ))}
+          </div>
+          <span class="text-xs text-base-content/55">
+            {takesChoice > 1
+              ? `${takesChoice} versions différentes d’un coup, ${takesChoice} crédits — tu choisis ensuite dans Versions.`
+              : "1 version, 1 crédit."}
+          </span>
+        </div>
+      ) : null}
+
       <div class="flex flex-wrap gap-2">
         <button
           type="button"
@@ -1230,7 +1261,7 @@ export default function TracksStep({
           type="button"
           class="btn btn-primary gap-2"
           disabled={genDisabled}
-          onClick={onGenerate}
+          onClick={() => onGenerate?.({ takes: takesChoice })}
           title={
             !hasLyricsText
               ? "Génère d’abord les paroles — le profil artiste ne suffit pas"
@@ -1267,7 +1298,7 @@ export default function TracksStep({
             onClick={() => onCancelGenerate()}
           >
             <XCircle size={18} />
-            Annuler
+            {takesChoice > 1 ? "Annuler les prises restantes" : "Annuler"}
           </button>
         ) : null}
       </div>
