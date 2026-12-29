@@ -8,20 +8,13 @@
 import { getSessionFromCookies, ROLE_ADMIN } from "./auth.js";
 import {
   assertGenerationAllowed as defaultAssertGenerationAllowed,
+  grantMonthlyCreditsIfDue as defaultGrantMonthlyCreditsIfDue,
   spendCredits as defaultSpendCredits,
 } from "./credits.js";
 import { getBillingState as defaultGetBillingState } from "./billing.js";
+import { getDb, ensureSchema } from "./db.js";
+import { settleChargedTake } from "./chargedGenerations.js";
 import { normalizeTakes } from "../lib/trackTakes.js";
-
-const CHARGED_TTL_MS = 2 * 60 * 60_000;
-/** Générations de lot déjà débitées (anti double débit si le client re-poll un résultat). */
-const chargedGenerations = new Map();
-
-function pruneCharged(now = Date.now()) {
-  for (const [k, at] of chargedGenerations) {
-    if (now - at > CHARGED_TTL_MS) chargedGenerations.delete(k);
-  }
-}
 
 function creditsError(message) {
   const err = new Error(message);
@@ -94,27 +87,29 @@ export function batchBillingContext(cookies, body) {
   return { session, chargeOnSuccess: !exempt && isBatchTake(body) };
 }
 
+async function defaultSettleCharge(email, ids, deps = {}) {
+  const grantMonthlyCreditsIfDue = deps.grantMonthlyCreditsIfDue || defaultGrantMonthlyCreditsIfDue;
+  if (!deps.skipGrant) {
+    await grantMonthlyCreditsIfDue(email);
+  }
+  const db = deps.db || getDb();
+  if (!deps.db) await ensureSchema();
+  return settleChargedTake(db, email, ids);
+}
+
 /**
  * Débite 1 crédit pour une prise de lot livrée. Idempotent par identifiant de génération.
  * Un échec de débit ne fait pas perdre la prise : il est signalé dans `chargeWarning`.
  */
 export async function settleBatchTake(bill, result, ids = [], deps = {}) {
-  const spendCredits = deps.spendCredits || defaultSpendCredits;
   if (!bill?.chargeOnSuccess || !bill?.session?.email || !result || typeof result !== "object") return result;
   if (!result.done || !result.track) return result;
-  pruneCharged();
-  const keys = ids.map((x) => String(x || "").trim()).filter(Boolean);
-  const already = keys.some((k) => chargedGenerations.has(k));
-  if (already) return { ...result, charged: false };
-  for (const k of keys) chargedGenerations.set(k, Date.now());
+  const settleCharge = deps.settleCharge || ((email, keys) => defaultSettleCharge(email, keys, deps));
   try {
-    const spent = await spendCredits(bill.session.email, 1);
+    const spent = await settleCharge(bill.session.email, ids);
+    if (spent?.already) return { ...result, charged: false };
     return { ...result, credits: spent.balance, charged: true };
   } catch (e) {
     return { ...result, charged: false, chargeWarning: e?.message || "Débit du crédit impossible" };
   }
-}
-
-export function _chargedSize() {
-  return chargedGenerations.size;
 }
