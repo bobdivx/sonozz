@@ -1,4 +1,5 @@
 import { createClient } from "@libsql/client";
+import { ensureChargedGenerationsTable } from "../chargedGenerations.js";
 
 let client;
 let ready;
@@ -250,6 +251,9 @@ export async function ensureSchema() {
       processed_at TEXT NOT NULL
     )
   `);
+
+  // Idempotence des débits de prises de lot (survit au redémarrage / blue-green).
+  await ensureChargedGenerationsTable(db);
 
   ready = true;
   await backfillLibraryColumns(db);

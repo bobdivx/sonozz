@@ -25,6 +25,7 @@ function cookiesFor(email, role) {
 
 function fakeCredits(balance) {
   const state = { balance, spent: [] };
+  const charged = new Set();
   return {
     state,
     deps: {
@@ -46,6 +47,21 @@ function fakeCredits(balance) {
         state.balance -= n;
         state.spent.push(n);
         return { balance: state.balance };
+      },
+      settleCharge: async (_email, ids = []) => {
+        const keys = ids.map((x) => String(x || "").trim()).filter(Boolean);
+        if (keys.some((k) => charged.has(k))) {
+          return { already: true, charged: false, balance: state.balance };
+        }
+        if (state.balance < 1) {
+          const e = new Error("Crédits insuffisants");
+          e.code = "CREDITS";
+          throw e;
+        }
+        state.balance -= 1;
+        state.spent.push(1);
+        for (const k of keys) charged.add(k);
+        return { already: false, charged: true, balance: state.balance };
       },
     },
   };
